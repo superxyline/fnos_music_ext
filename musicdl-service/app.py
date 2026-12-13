@@ -541,6 +541,88 @@ async def _head_probe(url: str, headers: dict, song_id: str) -> bool:
     return ok
 
 
+# --- 搜索后预热坏流探针（2026-12-13）-----------------------------------------
+# 首次点击在线无损歌要等 3MB 解码探针（酷我 CDN 实测 6.1 秒），正好卡在代理
+# 单次取流预算上，表现是「点了没反应、被跳下一首、再点一次才能播」。搜索引擎
+# 返回后对最可能被点的前几条后台预热探针，结果进 _PROBE_CACHE（TTL 600s），
+# 点击时命中缓存即可毫秒级起流。只预热无损档，条数与并发可调，失败静默。
+_WARM_PROBE_ITEMS = max(0, int(os.environ.get("MUSICDL_WARM_PROBE_ITEMS", "3")))
+_WARM_PROBE_CONCURRENCY = max(1, int(os.environ.get("MUSICDL_WARM_PROBE_CONCURRENCY", "2")))
+_WARM_PROBE_THROTTLE_S = max(0, int(os.environ.get("MUSICDL_WARM_PROBE_THROTTLE", "60")))
+_WARM_TASKS: "set[asyncio.Task]" = set()
+_WARM_SEEN: "dict[str, float]" = {}
+_WARM_SEM: "asyncio.Semaphore | None" = None
+
+
+def _warm_sem() -> asyncio.Semaphore:
+    global _WARM_SEM
+    if _WARM_SEM is None:
+        _WARM_SEM = asyncio.Semaphore(_WARM_PROBE_CONCURRENCY)
+    return _WARM_SEM
+
+
+def _probe_needed(item: dict) -> bool:
+    """与 /stream 的 _maybe_downgrade 同口径：只有会触发探针的条目才值得预热。"""
+    ext = str(item.get("ext") or "").lower()
+    src = str(item.get("source") or "").lower()
+    return bool(item.get("id") and item.get("download_url")) and ext in _PROBE_EXTS and src != "bilibili"
+
+
+def _schedule_probe_warmup(keyword: str, items: list) -> None:
+    """注册后台预热；绝不阻塞搜索结果返回，也绝不因预热失败影响搜索。"""
+    if not items or _WARM_PROBE_ITEMS <= 0:
+        return
+    now = time.time()
+    if len(_WARM_SEEN) > 500:
+        for key, ts in list(_WARM_SEEN.items()):
+            if now - ts >= _WARM_PROBE_THROTTLE_S:
+                _WARM_SEEN.pop(key, None)
+    last = _WARM_SEEN.get(keyword)
+    if last is not None and now - last < _WARM_PROBE_THROTTLE_S:
+        return
+    targets: list[str] = []
+    for item in items:
+        if len(targets) >= _WARM_PROBE_ITEMS:
+            break
+        if not _probe_needed(item):
+            continue
+        song_id = str(item.get("id"))
+        with _PROBE_CACHE_LOCK:
+            hit = _PROBE_CACHE.get(song_id)
+        if hit is not None and (now - hit[0]) < _PROBE_TTL:
+            continue
+        targets.append(song_id)
+    if not targets:
+        return
+    _WARM_SEEN[keyword] = now
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # 无运行中的事件循环（退出/测试环境）
+        return
+    task = loop.create_task(_warm_probe_targets(targets))
+    _WARM_TASKS.add(task)
+    task.add_done_callback(_WARM_TASKS.discard)
+
+
+async def _warm_probe_targets(song_ids: "list[str]") -> None:
+    sem = _warm_sem()
+
+    async def one(song_id: str) -> None:
+        entry = _cache_get(song_id)
+        if entry is None:
+            return
+        item = entry.get("item") or {}
+        url = item.get("download_url")
+        if not url:
+            return
+        headers = dict(entry.get("download_headers") or {})
+        async with sem:
+            ok = await _head_probe(str(url), headers, song_id)
+        logger.info("warm probe %s for %s", "ok" if ok else "FAILED", song_id)
+
+    await asyncio.gather(*(one(sid) for sid in song_ids), return_exceptions=True)
+
+
 def _kuwo_force_mp3_url_sync(song_id: str) -> "tuple[str, dict] | None":
     """kuwo 官方 convert_url2 直取 320k mp3 档（无需登录，实测干净）。"""
     try:
@@ -906,7 +988,10 @@ async def search(
             "errors": errors,
         }
 
-    return await SINGLE_FLIGHT.run((keyword, cache_key), _do_search)
+    result = await SINGLE_FLIGHT.run((keyword, cache_key), _do_search)
+    if isinstance(result, dict):
+        _schedule_probe_warmup(keyword, result.get("items") or [])
+    return result
 
 
 @app.get("/info")

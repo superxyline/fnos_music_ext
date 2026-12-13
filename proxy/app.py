@@ -5021,6 +5021,15 @@ async def _recover_source(request: Request, guid: str, entry: dict | None) -> bo
         _FETCH_SCOPE.reset(token)
 
 
+# 首次取流预算（2026-12-13）：musicdl 对无损档的坏流探针要 Range 下载 3MB 并
+# 解码验证，酷我 CDN 冷启动实测 6.1 秒，正好压在旧的 6s 单次预算上——首播会被
+# 打成 404 让 App 跳歌（再点一次缓存命中才成功）。单次 9s 覆盖「探针 + 建流」，
+# 总预算 15s 容纳 2 次尝试 + 一次源恢复重搜。musicdl 侧已同步做搜索后预热，
+# 这里的余量只兜「搜完立刻点」的窗口。
+_ONLINE_STREAM_OPEN_TIMEOUT_S = 9.0
+_ONLINE_STREAM_TOTAL_BUDGET_S = 15.0
+
+
 async def _open_online_stream(request: Request, guid: str, range_header: str | None):
     """Resolve and read first bytes before committing HTTP headers to the client."""
     source = source_from_online_guid(guid)
@@ -6270,7 +6279,7 @@ async def _stream_head_response(request: Request, guid: str, cached: str | None,
         return Response(status_code=full.status_code, headers=dict(full.headers))
     opened = None
     try:
-        opened = await asyncio.wait_for(_open_online_stream(request, guid, range_header), timeout=4.0)
+        opened = await asyncio.wait_for(_open_online_stream(request, guid, range_header), timeout=_ONLINE_STREAM_OPEN_TIMEOUT_S)
     except Exception:
         opened = None
     if not opened:
@@ -6345,7 +6354,7 @@ async def stream_track(request: Request, subpath: str = ""):
     # Byte offsets are encoding-specific: do not cross sources on seek/probe.
     if should_cache(range_header) and item and request.query_params.get("_ext_rendition") != "1":
         candidates += [online_guid_from_item(x) for x in ordered_stream_alternatives(item)]
-    deadline = asyncio.get_running_loop().time() + 12.0
+    deadline = asyncio.get_running_loop().time() + _ONLINE_STREAM_TOTAL_BUDGET_S
     for candidate in list(dict.fromkeys(candidates))[:3]:
         if not _source_enabled(candidate):
             continue
@@ -6355,7 +6364,7 @@ async def stream_track(request: Request, subpath: str = ""):
                 break
             try:
                 # 单次解析预算与 musicbox-service 进程内取链（毫秒级）+ 网络抖动余量对齐
-                opened = await asyncio.wait_for(_open_online_stream(request, candidate, range_header), timeout=min(6.0, remaining))
+                opened = await asyncio.wait_for(_open_online_stream(request, candidate, range_header), timeout=min(_ONLINE_STREAM_OPEN_TIMEOUT_S, remaining))
             except Exception as exc:
                 logger.warning("Stream startup failed for %s: %s", candidate, type(exc).__name__)
                 opened = None

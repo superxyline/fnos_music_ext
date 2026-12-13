@@ -71,6 +71,7 @@ def clean_state(monkeypatch):
     """每个测试重置全局状态，并使用较短的测试配置。"""
     app_module._SONG_CACHE.clear()
     app_module.SEARCH_CACHE.clear()
+    app_module._WARM_SEEN.clear()
     _RELEASE_SLOW_SOURCES.clear()
     workers = SourceBulkhead(app_module.SOURCE_NAMES.values())
     monkeypatch.setattr(app_module, "SOURCE_WORKERS", workers)
@@ -915,3 +916,59 @@ def test_kuwo_force_mp3_url_extracts_from_official_api(monkeypatch):
     assert result is not None
     assert result[0].startswith("http://kw-er.kuwo.cn/") and "mp3" in result[0]
     assert result[1]["User-Agent"] == "okhttp/3.10.0"
+
+
+def test_probe_needed_matches_stream_probe_scope():
+    """预热与 /stream 的 _maybe_downgrade 同口径：只预热真正会触发探针的条目。"""
+    assert app_module._probe_needed(
+        {"id": "kuwo:1", "source": "kuwo", "ext": "flac", "download_url": "http://x/1.flac"})
+    assert app_module._probe_needed(
+        {"id": "lx:1", "source": "lx", "ext": "ape", "download_url": "http://x/1.ape"})
+    # B 站音轨是官方转码 AAC，服务端不探针，预热也不做
+    assert not app_module._probe_needed(
+        {"id": "bilibili:1", "source": "bilibili", "ext": "m4a", "download_url": "http://x/1.m4a"})
+    # 有损档不探针
+    assert not app_module._probe_needed(
+        {"id": "kuwo:2", "source": "kuwo", "ext": "mp3", "download_url": "http://x/2.mp3"})
+    # 没有可播直链就不预热（避免预热阶段空转）
+    assert not app_module._probe_needed(
+        {"id": "kuwo:3", "source": "kuwo", "ext": "flac", "download_url": ""})
+
+
+def test_search_schedules_warm_probe(monkeypatch, clean_state):
+    """搜索返回无损档后注册后台探针预热，首次点击不必再等 3MB 探测。"""
+    probed: list[str] = []
+
+    async def _fake_head_probe(url, headers, song_id):
+        probed.append(song_id)
+        return True
+
+    monkeypatch.setattr(app_module, "_head_probe", _fake_head_probe)
+    monkeypatch.setattr(
+        app_module, "_search_one_source",
+        _fake_search_factory({}, {"KuwoMusicClient": {"start": 1, "count": 2, "ext": "flac"}}),
+    )
+    # TestClient 的 portal 在 with 块内常驻，后台预热任务才有机会跑完
+    with TestClient(app_module.app) as client:
+        resp = client.get("/search", params={"keyword": "warm", "limit": 5, "sources": "kuwo"})
+        assert resp.status_code == 200
+        assert len(resp.json()["items"]) == 2
+        deadline = time.time() + 5
+        while time.time() < deadline and len(probed) < 2:
+            time.sleep(0.05)
+    assert len(probed) == 2, f"expected both lossless items prewarmed, got {probed}"
+
+
+def test_warm_probe_throttled_per_keyword(monkeypatch, clean_state):
+    """同一关键词在节流窗口内只注册一次预热，重复搜索不重复烧 CDN 流量。"""
+    clauses: list[list[str]] = []
+
+    async def _fake_warm(song_ids):
+        clauses.append(list(song_ids))
+
+    monkeypatch.setattr(app_module, "_warm_probe_targets", _fake_warm)
+    items = [{"id": "kuwo:9", "source": "kuwo", "ext": "flac", "download_url": "http://x/9.flac"}]
+    app_module._schedule_probe_warmup("same-keyword", items)
+    first = app_module._WARM_SEEN["same-keyword"]
+    app_module._schedule_probe_warmup("same-keyword", items)
+    assert app_module._WARM_SEEN["same-keyword"] == first

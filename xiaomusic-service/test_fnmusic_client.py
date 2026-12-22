@@ -37,7 +37,7 @@ def test_client_ignores_env_proxy():
     """
     assert "trust_env=False" in CLIENT_PY
     scan = APP_PY[APP_PY.index("async def scan_fnmusic("):]
-    scan = scan[:scan.index("\n\n")]
+    scan = scan[:scan.index('@app.post("/api/wizard/fnmusic")')]
     assert "trust_env=False" in scan
 
 
@@ -65,11 +65,13 @@ def test_client_normalizes_base_url_on_login():
 def test_scan_fnmusic_follows_redirects_and_resolves():
     """扫描必须跟随重定向 + 关 TLS 校验，并返回最终源站地址。"""
     scan = APP_PY[APP_PY.index("async def scan_fnmusic("):]
-    scan = scan[:scan.index("\n\n")]
+    scan = scan[:scan.index('@app.post("/api/wizard/fnmusic")')]
     assert "follow_redirects=True" in scan
     assert "verify=False" in scan
-    # 跟随后的最终源站（强制 HTTPS 时即 https://:5667）而非原始候选地址
-    assert "urlparse(str(r.url))" in scan
+    # 3.8.7：最终源站解析（跟随重定向后的 origin）移入 gateway_discovery.discover_gateways
+    assert "discover_gateways(" in scan
+    gd = (HERE / "gateway_discovery.py").read_text(encoding="utf-8")
+    assert 'urlparse(str(getattr(r, "url", url)))' in gd
 
 
 def test_wizard_persists_resolved_base_url():

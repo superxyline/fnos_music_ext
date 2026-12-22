@@ -265,8 +265,8 @@ def test_app_integrates_audio_id_resolver():
 
 
 def test_patch_shortcircuits_non_play_music_devices():
-    """非 play_music 路径设备不得打搜索接口（照搬上游短路）。"""
-    assert "hardware in NEED_USE_PLAY_MUSIC_API" in APP_PY
+    """非 play_music 路径设备不得打搜索接口（3.8.7 起改走统一判定 _want_music_api）。"""
+    assert "if not _want_music_api(hardware, cfg):" in APP_PY
     assert "return fixed" in APP_PY
     # 短路分支必须用上游默认值语义
     assert "DEFAULT_AUDIO_ID" in APP_PY

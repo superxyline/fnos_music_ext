@@ -53,6 +53,15 @@ from native.keywords import (
     USER_KEY_WORD_DICT_DEFAULT,
     is_lyric_query,
 )
+from native.speaker import (
+    DEFAULT_MUSIC_API_MODELS,
+    needs_pre_stop,
+    norm_hw,
+    norm_models,
+    tts_api_candidates,
+    want_music_api,
+)
+from native.authfix import patch_auth_recovery
 
 # ---------------- 配置 ----------------
 # 数据目录独立子目录：避免与 musicbox/lxmusic 等服务的数据混居（同卷 /data）
@@ -134,6 +143,81 @@ def save_json(path: Path, data):
 # load_json 读到文件就整份返回，新键缺席导致 /sync 500）
 CFG = {**DEFAULT_CONFIG, **load_json(BRIDGE_CONFIG_FILE, {})}
 
+
+# ---------------- 3.8.7：型号接口 / TTS 取流确认 / 断点续播 所需状态 ----------------
+# /music 静态文件访问记录（path → 最近访问时间）。TTS 播报后「设备是否来取流」
+# 只能靠它证明：L05B 等型号会先试探好几次，没等到取流就起计时会把播报在出声
+# 前当成播完（trackferry #81）。
+_MUSIC_ACCESS: dict = {}
+# device_id → 强制播放接口（"music_api" / "url"）：TTS 换接口重试时临时写入，
+# 在 patch_play_api 的 play_one_url 里消费一次即弹掉。
+_FORCE_PLAY_API: dict = {}
+_TTS_API_FILE = BRIDGE_DIR / "tts_api.json"
+_TTS_API_MEMORY: dict = load_json(_TTS_API_FILE, {}) or {}
+
+
+def _music_api_prefs() -> "tuple[frozenset, frozenset]":
+    """用户双清单（显式启用/禁用），存在 bridge/config.json。"""
+    return (norm_models(CFG.get("music_api_models_enabled")),
+            norm_models(CFG.get("music_api_models_disabled")))
+
+
+def _want_music_api(hardware: str, cfg=None) -> bool:
+    enabled, disabled = _music_api_prefs()
+    force_all = bool(getattr(cfg, "use_music_api", False)
+                     or getattr(cfg, "continue_play", False))
+    return want_music_api(hardware, enabled=enabled, disabled=disabled,
+                          force_all=force_all)
+
+
+class _MusicAccessStaticFiles(StaticFiles):
+    """记录 /music 文件访问：TTS「设备是否来取流」的唯一证据。"""
+
+    async def get_response(self, path, scope):
+        try:
+            key = str(path).replace("\\", "/")
+            _MUSIC_ACCESS[key] = time.time()
+            if len(_MUSIC_ACCESS) > 400:
+                for k in sorted(_MUSIC_ACCESS, key=_MUSIC_ACCESS.get)[:200]:
+                    _MUSIC_ACCESS.pop(k, None)
+        except Exception:  # noqa: BLE001
+            pass
+        return await super().get_response(path, scope)
+
+
+def _music_fetched(file_path: str, since: float) -> bool:
+    """该文件在 since 之后是否被取过（按相对路径或文件名匹配）。"""
+    try:
+        rel = os.path.relpath(str(file_path), str(MUSIC_DIR)).replace("\\", "/")
+    except Exception:  # noqa: BLE001
+        rel = ""
+    base = os.path.basename(str(file_path))
+    for key, ts in list(_MUSIC_ACCESS.items()):
+        if ts >= since and (key == rel or os.path.basename(key) == base):
+            return True
+    return False
+
+
+def _tts_takeoff_wait() -> float:
+    try:
+        return max(0.3, min(10.0, float(os.getenv("FNMUSIC_TTS_TAKEOFF_WAIT", "2.5") or 2.5)))
+    except ValueError:
+        return 2.5
+
+
+def _remember_tts_api(hardware: str, api: str) -> None:
+    """记住某型号可用的播报接口（music_api / url），持久化到 bridge/tts_api.json。"""
+    hw = norm_hw(hardware)
+    if not hw or api not in ("music_api", "url"):
+        return
+    if _TTS_API_MEMORY.get(hw) == api:
+        return
+    _TTS_API_MEMORY[hw] = api
+    with contextlib.suppress(Exception):
+        save_json(_TTS_API_FILE, _TTS_API_MEMORY)
+    log.info("[tts] 记住 %s 可用播报接口: %s", hw, api)
+
+
 # 小米曲库 audio_id 缓存（X4B 等带屏设备屏幕显示的元数据来源，见 audio_id_resolver）
 AUDIO_ID_CACHE = AudioIdCache(AUDIO_ID_CACHE_FILE)
 
@@ -171,6 +255,9 @@ def create_native():
     )
     XM = NativeCore(cfg, log)
     XM.bridge = STATE  # 口令收藏：/play 记录当前播放 + favorites 快照判断
+    # 每设备三级模式（3.8.7）：bridge/config.json 持久化，默认 takeover 兼容旧行为
+    XM.device_modes = dict(CFG.get("device_modes") or {})
+    XM.default_device_mode = str(CFG.get("default_device_mode") or "takeover")
 
 
 app = FastAPI(title="小爱音箱·飞牛音乐")
@@ -331,6 +418,9 @@ async def lifespan(_app):
     # 1. 创建引擎实例（需要事件循环，lifespan 保证先于请求执行）
     create_native()
     log.info("引擎: native（复用 xiaomusic 登录/设备/轮询/播放组件，自建编排）")
+    # 1.5 登录自愈护栏（3.8.7 自测）：必须在首次登录前装上——设备离线等非鉴权错误
+    #     不能触发重登，更不能覆盖/清空 token（实测会把整个账号登出）
+    patch_auth_recovery(log)
     # 2. 手动驱动登录+口令轮询（等效 xiaomusic 自身 lifespan 的行为）
     asyncio.create_task(XM.run_forever())
     # 3. 播放行为修正：口令重发时重新打乱歌单（见 patch_playlist_behavior）
@@ -341,6 +431,10 @@ async def lifespan(_app):
     patch_poll_watchdog()
     # 3.7 audio_id 解析：带屏设备屏幕显示正确的歌曲信息（见 patch docstring）
     patch_audio_id_resolver()
+    # 3.72 型号级播放接口（22 型号 + 双清单）+ K03 预停（3.8.7）
+    patch_play_api()
+    # 3.73 两轮 pause→stop 打断 + HD 非零回执回读（3.8.7）
+    patch_device_interrupt()
     # 3.75 TTS 定时器：播报结束取消上游的"到点停止"，避免播报后把音乐停掉
     patch_tts_timer()
     # 3.8 轮询间隔守卫：登录态变化时把 pull_ask_sec 在 1s / 60s 之间切换
@@ -354,7 +448,7 @@ async def lifespan(_app):
     #     小爱会提示"播放服务遇到问题"。
     #     （v3.3.0 起潜伏的 bug：2026-10-18~19 日志里 26 次请求全部 404，
     #      xiaomusic/native 两引擎同病——引擎只负责拼 URL，路由在桥接侧）
-    _app.mount("/music", StaticFiles(directory=str(MUSIC_DIR)), name="music")
+    _app.mount("/music", _MusicAccessStaticFiles(directory=str(MUSIC_DIR)), name="music")
     # 4. 启动桥接同步循环
     asyncio.create_task(sync_loop())
     log.info("fnmusic-xiaomusic v2 启动完成，端口 %s", BRIDGE_PORT)
@@ -970,7 +1064,6 @@ def patch_audio_id_resolver():
     if XM is None:
         return
     try:
-        from xiaomusic.const import NEED_USE_PLAY_MUSIC_API
         from xiaomusic.device_player import XiaoMusicDevice
     except ImportError:
         log.info("[audio_id] 无 xiaomusic 环境，跳过 audio_id 解析包装")
@@ -983,10 +1076,9 @@ def patch_audio_id_resolver():
         name = (name or "").strip()
         if not name:
             return fixed
-        use_api = bool(getattr(cfg, "use_music_api", False)
-                       or getattr(cfg, "continue_play", False))
         hardware = getattr(self, "hardware", "") or ""
-        if not (use_api or hardware in NEED_USE_PLAY_MUSIC_API):
+        # 3.8.7：与 play_one_url 同一套判定（22 型号默认表 + 用户双清单）
+        if not _want_music_api(hardware, cfg):
             # 非 play_music 路径的设备屏幕不显示卡片，照搬上游：用配置值
             return fixed
         # 1. 缓存优先（"" = 负缓存：查过曲库没有）
@@ -1016,6 +1108,104 @@ def patch_audio_id_resolver():
 
     XiaoMusicDevice._get_audio_id = patched
     log.info("[audio_id] 屏幕音频ID解析已生效（缓存 %s）", AUDIO_ID_CACHE.stats())
+
+
+def patch_play_api():
+    """型号级播放接口 + K03 预停（3.8.7）。
+
+    - 接口判定：显式禁用 > 显式启用 > 全局 use_music_api/continue_play >
+      22 型号默认表（native.speaker）。部分 Pro/Sound 固件只认
+      player_play_music，走直链就是「日志 Playing 但无声」（songloft #164）。
+    - K03（儿童版）直收 REPLACE_ALL 只停旧播不拉新流：走 Music API 前先
+      pause→stop 预停；顺序放在 _get_audio_id（曲目/歌词查询）之后、推流之前。
+    """
+    try:
+        from xiaomusic.device_player import XiaoMusicDevice
+    except ImportError:
+        log.info("[play-api] 无 xiaomusic 环境，跳过型号接口包装")
+        return
+
+    async def patched(self, device_id, url, name):
+        cfg = getattr(self, "config", None)
+        hw = norm_hw(getattr(self, "hardware", ""))
+        enabled, disabled = _music_api_prefs()
+        forced = _FORCE_PLAY_API.pop(device_id, None)
+        if forced:
+            use_api = (forced == "music_api") and hw not in disabled
+        else:
+            use_api = want_music_api(
+                hw, enabled=enabled, disabled=disabled,
+                force_all=bool(getattr(cfg, "use_music_api", False)
+                               or getattr(cfg, "continue_play", False)))
+        continue_play = bool(getattr(cfg, "continue_play", False)) and hw not in disabled
+        try:
+            audio_id = await self._get_audio_id(name)
+            mina = self.auth_manager.mina_service
+            if use_api and needs_pre_stop(hw):
+                # K03：等 _get_audio_id 查询结束后再预停（songloft #164）
+                for fn_name in ("player_pause", "player_stop"):
+                    try:
+                        await getattr(mina, fn_name)(device_id)
+                    except Exception as e:  # noqa: BLE001
+                        log.debug("[play-api] K03 预停 %s 失败: %s", fn_name, e)
+            if continue_play and use_api:
+                ret = await mina.play_by_music_url(device_id, url, _type=1, audio_id=audio_id)
+            elif use_api:
+                ret = await mina.play_by_music_url(device_id, url, audio_id=audio_id)
+            else:
+                ret = await mina.play_by_url(device_id, url)
+            log.info("[play-api] %s hw=%s api=%s", name or "(tts)", hw or "?",
+                     "music" if use_api else "url")
+            return ret
+        except Exception as e:  # noqa: BLE001
+            log.exception("[play-api] play_one_url 异常: %s", e)
+            return None
+
+    XiaoMusicDevice.play_one_url = patched
+    log.info("[play-api] 型号级播放接口已生效（%d 个默认型号 + 用户双清单）",
+             len(DEFAULT_MUSIC_API_MODELS))
+
+
+def patch_device_interrupt():
+    """两轮 pause→stop 打断（3.8.7，songloft interrupt-answer 的移植）。
+
+    上游 force_stop_xiaoai 只做一轮 pause + 条件 stop：L05b 被打断回答后还会
+    继续说/播故事；HD 型 stop 回执非零但实际已停。改为两轮（间隔 600ms），
+    非零回执回读两次新状态（0/2/3）确认。FNMUSIC_INTERRUPT_ROUNDS=1 可退回单轮。
+    """
+    try:
+        from xiaomusic.device_player import XiaoMusicDevice
+    except ImportError:
+        log.info("[interrupt] 无 xiaomusic 环境，跳过打断包装")
+        return
+    from native.interrupt import interrupt_speaker
+
+    def _rounds() -> int:
+        try:
+            return max(1, min(4, int(os.getenv("FNMUSIC_INTERRUPT_ROUNDS", "2") or 2)))
+        except ValueError:
+            return 2
+
+    async def patched(self, device_id):
+        mina = getattr(getattr(self, "auth_manager", None), "mina_service", None)
+        if mina is None:
+            return None
+        try:
+            res = await interrupt_speaker(
+                pause=lambda: mina.player_pause(device_id),
+                stop=lambda: mina.player_stop(device_id),
+                get_status=lambda: mina.player_get_status(device_id),
+                rounds=_rounds(),
+            )
+            log.info("[interrupt] 完成 ok=%s rounds=%s/%s device=%s",
+                     res["ok"], res["rounds_done"], res["rounds_total"], device_id)
+            return res
+        except Exception as e:  # noqa: BLE001
+            log.debug("[interrupt] 打断异常: %s", e)
+            return None
+
+    XiaoMusicDevice.force_stop_xiaoai = patched
+    log.info("[interrupt] 两轮 pause→stop 打断已生效（rounds=%s）", _rounds())
 
 
 def patch_tts_timer():
@@ -1081,14 +1271,90 @@ def patch_tts_timer():
             return
         return await original_tts(self, value)
 
-    async def patched_edge_tts(self, value):
-        # 回退路径：记录 TTS 前的播放状态，定时器到点时据此恢复原曲
+    async def _wait_takeoff(mp3_path: str, since: float, timeout: float) -> bool:
+        """等 /music 文件被设备真正取流（L05B 会先试探多次，取流才是出声证据）。"""
+        deadline = time.time() + max(0.1, float(timeout))
+        while time.time() < deadline:
+            if _music_fetched(mp3_path, since):
+                return True
+            await asyncio.sleep(0.15)
+        return _music_fetched(mp3_path, since)
+
+    async def _push_tts(self, url: str, api: str):
+        device_id = getattr(self, "device_id", None)
+        if device_id is None:
+            return await self.group_player_play(url)
+        _FORCE_PLAY_API[device_id] = api
         try:
-            playing = bool(getattr(self, "is_playing", False))
-            self._tts_resume_music = self.get_cur_music() if playing else ""
-        except Exception:  # noqa: BLE001
-            self._tts_resume_music = ""
-        return await original_edge(self, value)
+            return await self.group_player_play(url)
+        finally:
+            _FORCE_PLAY_API.pop(device_id, None)
+
+    async def patched_edge_tts(self, value):
+        """edge-tts 回退播报（3.8.7）：先确认真被取流，再起播报计时。
+
+        上游直接「推流 → 立刻 duration+2 定时 → stop」：L05B 这类音箱放之前
+        会先试探几次，播报常在出声前就被当成播完停掉（trackferry #81）。
+        现在：推流后等 /music 文件被访问（取流证据）→ 没来取就换接口
+        （music_api ↔ url）重推一次并记住该型号可用组合 → 再把计时起算。
+        """
+        try:
+            from xiaomusic.utils.music_utils import get_local_music_duration
+            from xiaomusic.utils.network_utils import text_to_mp3
+        except ImportError:
+            return await original_edge(self, value)
+        try:
+            if getattr(self, "_tts_timer", None):
+                self._tts_timer.cancel()
+                self._tts_timer = None
+            # 记录 TTS 前的播放状态，定时器到点时据此恢复原曲（patched_stop）
+            try:
+                playing = bool(getattr(self, "is_playing", False))
+                self._tts_resume_music = self.get_cur_music() if playing else ""
+            except Exception:  # noqa: BLE001
+                self._tts_resume_music = ""
+            mp3_path = await text_to_mp3(
+                text=value, save_dir=self.config.temp_dir,
+                voice=self.config.edge_tts_voice,
+            )
+            url = self.xiaomusic.music_library._get_file_url(mp3_path)
+            hw = norm_hw(getattr(self, "hardware", ""))
+            first, second = tts_api_candidates(_TTS_API_MEMORY.get(hw))
+            wait_s = _tts_takeoff_wait()
+            sent_at = time.time()
+            await _push_tts(self, url, first)
+            got = await _wait_takeoff(mp3_path, sent_at, wait_s)
+            if not got:
+                log.info("[tts] 播报未被取流（%s），换接口重试：%s → %s",
+                         hw or "?", first, second)
+                sent_at = time.time()
+                await _push_tts(self, url, second)
+                got = await _wait_takeoff(mp3_path, sent_at, wait_s)
+                if got:
+                    _remember_tts_api(hw, second)
+            elif _TTS_API_MEMORY.get(hw) != first:
+                _remember_tts_api(hw, first)
+            if not got:
+                log.warning("[tts] 两种接口都未看到取流（%s），仍按原时长计时", hw or "?")
+            duration = await get_local_music_duration(mp3_path, self.config)
+            if duration <= 0:
+                return
+            log.info("[tts] edge-tts 播报已起计时 %.1fs（取流=%s）", duration, got)
+
+            async def _tts_timeout():
+                await asyncio.sleep(duration + 2)
+                try:
+                    if self._tts_timer is asyncio.current_task():
+                        self._tts_timer = None
+                    await self.stop(arg1="notts")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    log.error("[tts] 播报定时器异常: %s", e)
+
+            self._tts_timer = asyncio.create_task(_tts_timeout())
+        except Exception as e:  # noqa: BLE001
+            log.exception("[tts] edge-tts 播报失败: %s", e)
 
     async def patched_stop(self, arg1=""):
         resume = getattr(self, "_tts_resume_music", "") if arg1 == "notts" else ""
@@ -1209,7 +1475,7 @@ def _now_playing() -> dict:
 # ---------------- 音频流代理（桥接 → 飞牛） ----------------
 @app.get("/play")
 @app.head("/play")
-async def play(request: Request, guid: str):
+async def play(request: Request, guid: str, start: float = 0.0):
     """带认证请求飞牛音乐取流，跟随 302，流式回传（支持 Range）。
 
     FLAC 等音箱媒体播放器不支持的格式（实测 L05B「播放中但静音」）在
@@ -1234,6 +1500,14 @@ async def play(request: Request, guid: str):
             XM.last_played_title = _favorite_display_name(guid) or ""
             XM.last_played_at = time.time()
             log.info("[play] 记录当前播放 guid=%s（来源 %s）", guid[:40], client_host)
+    # 3.8.7 闲聊续播断点：X4B 等设备被小爱回答打断后会自己重取同一首 /play（无 start
+    # → 从头拉流，用户听到“歌又从头了”）。若该 guid 刚被闲聊未匹配口令标过断点，
+    # 这次重取流直接从断点前 1.5s 起转，并修正桥接计时（避免下一首定时器提前切）。
+    chat_did, chat_start = "", 0.0
+    if (XM is not None and client_host not in ("", "127.0.0.1", "::1", GATEWAY_IP)
+            and float(start or 0.0) <= 0.0):
+        with contextlib.suppress(Exception):
+            chat_did, chat_start = XM.chat_resume_start(guid)
     STATE.fn = STATE.fn or new_fn_client()
     range_header = request.headers.get("range")
     try:
@@ -1249,8 +1523,16 @@ async def play(request: Request, guid: str):
             return JSONResponse(
                 {"error": f"飞牛返回 HTTP {resp.status_code}", "detail": body[:200]},
                 status_code=resp.status_code)
-        if _needs_transcode(resp.headers.get("Content-Type", "")):
-            return await _transcode_response(resp)
+        force_start = max(0.0, float(start or 0.0))
+        if force_start <= 0.0 and chat_start > 0.5:
+            force_start = chat_start
+            log.info("[resume] 闲聊后续播：设备重取流命中断点 guid=%s start=%.1fs 来源=%s",
+                     guid[:40], chat_start, client_host)
+            if chat_did:
+                asyncio.create_task(XM.apply_chat_resume_start(chat_did, chat_start))
+        if force_start > 0 or _needs_transcode(resp.headers.get("Content-Type", "")):
+            # start>0（闲聊后断点续播）：无论原格式都要 ffmpeg -ss 起转
+            return await _transcode_response(resp, start=force_start)
         if range_header:
             await resp.aclose()
             resp = await STATE.fn.open_stream(guid, range_header=range_header)
@@ -1278,6 +1560,23 @@ async def play(request: Request, guid: str):
 # /play 转码：FLAC（实测 L05B 解码静音）→ mp3 320k。transcode_mode=off 关闭。
 TRANSCODE_TYPES = {"audio/flac"}
 
+# 转码边界（3.8.7）：卡住的 ffmpeg / 无数据的上游必须尽快放开，否则占住协程
+# 与并发位让后面的歌全放不出来（trackferry 1.28：转码卡住或超时立刻放开）。
+# 空闲超时 = 多久没有新输出就放弃；总时限 = 单个转码会话最长存活。
+_TRANSCODE_IDLE_TIMEOUT_S = max(1.0, float(os.getenv("FNMUSIC_TRANSCODE_IDLE_TIMEOUT", "20") or 20))
+_TRANSCODE_MAX_SECONDS = max(10.0, float(os.getenv("FNMUSIC_TRANSCODE_MAX_SECONDS", "900") or 900))
+_TRANSCODE_CONCURRENCY = max(1, int(os.getenv("FNMUSIC_TRANSCODE_CONCURRENCY", "2") or 2))
+_TRANSCODE_ACQUIRE_TIMEOUT_S = max(0.5, float(os.getenv("FNMUSIC_TRANSCODE_QUEUE_TIMEOUT", "10") or 10))
+_TRANSCODE_SEM = None
+
+
+def _transcode_sem():
+    """有界并发：同一时刻最多 N 路 ffmpeg（容器 CPU 有限，转码抢核会拖垮播放）。"""
+    global _TRANSCODE_SEM
+    if _TRANSCODE_SEM is None:
+        _TRANSCODE_SEM = asyncio.Semaphore(_TRANSCODE_CONCURRENCY)
+    return _TRANSCODE_SEM
+
 
 def _needs_transcode(content_type: str) -> bool:
     mode = str(CFG.get("transcode_mode", "auto") or "auto").strip().lower()
@@ -1287,19 +1586,46 @@ def _needs_transcode(content_type: str) -> bool:
     return ctype in TRANSCODE_TYPES
 
 
-async def _transcode_response(resp) -> StreamingResponse:
-    """上游音频流 → ffmpeg → mp3 流式响应；客户端断开/上游结束时清理子进程。"""
+async def _transcode_response(resp, start: float = 0.0) -> StreamingResponse:
+    """上游音频流 → ffmpeg → mp3 流式响应；客户端断开/上游结束/空闲超时均清理子进程。
+
+    `start > 0` 时用 `ffmpeg -ss` 从该秒数起转（断点续播：从断点前 1.5s 重推）。
+    空闲超时（无输出）与总时限到点都会立刻退出并释放并发位，下游拿到的流结束，
+    播放器可重新拉取；绝不会因为一路卡死而占住并发位不放。
+    """
+    sem = _transcode_sem()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=_TRANSCODE_ACQUIRE_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        # 转码位排满且等待超时：退回直通（≤音频原格式），不阻塞请求线程
+        log.warning("[play] 转码并发已满（%d），退回直通", _TRANSCODE_CONCURRENCY)
+        return StreamingResponse(
+            resp.aiter_bytes(),
+            media_type=resp.headers.get("Content-Type", "application/octet-stream"))
+    released = False
+
+    def _release():
+        nonlocal released
+        if not released:
+            released = True
+            with contextlib.suppress(Exception):
+                sem.release()
+
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    if start > 0:
+        args += ["-ss", f"{start:.2f}"]
+    args += ["-i", "pipe:0", "-vn",
+             "-c:a", "libmp3lame", "-b:a", "320k",
+             "-f", "mp3", "pipe:1"]
     try:
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-i", "pipe:0", "-vn",
-            "-c:a", "libmp3lame", "-b:a", "320k",
-            "-f", "mp3", "pipe:1",
+            *args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
     except Exception as e:  # noqa: BLE001
+        _release()
         # 无 ffmpeg / 启动失败：退回直通，静音也比没歌强不了多少，但至少不崩
         log.warning("[play] ffmpeg 不可用，退回直通原格式: %s", e)
         return StreamingResponse(
@@ -1314,37 +1640,58 @@ async def _transcode_response(resp) -> StreamingResponse:
         try:
             async for chunk in resp.aiter_bytes():
                 proc.stdin.write(chunk)
-                await proc.stdin.drain()
-        except Exception as exc:  # noqa: BLE001  # 客户端断开/上游异常：让 ffmpeg 收到 EOF 自然收尾
+                await asyncio.wait_for(proc.stdin.drain(), timeout=_TRANSCODE_IDLE_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001  # 客户端断开/上游异常/写堵塞超时：让 ffmpeg 收到 EOF
             err = exc
         finally:
             if err is not None:
-                log.debug("[play] 转码泵中断（客户端断开属正常）: %s", err)
+                log.debug("[play] 转码泵中断（客户端断开/超时属正常）: %s", err)
             with contextlib.suppress(Exception):
                 await proc.stdin.close()
 
     async def _gen():
         pump = asyncio.create_task(_pump())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _TRANSCODE_MAX_SECONDS
         try:
             while True:
-                chunk = await proc.stdout.read(64 * 1024)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    log.warning("[play] 转码超过总时限 %.0fs，强制结束", _TRANSCODE_MAX_SECONDS)
+                    break
+                idle = min(_TRANSCODE_IDLE_TIMEOUT_S, remaining)
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(64 * 1024), timeout=idle)
+                except asyncio.TimeoutError:
+                    log.warning("[play] 转码空闲超时 %.0fs（上游无数据/ffmpeg 卡住），释放连接",
+                                _TRANSCODE_IDLE_TIMEOUT_S)
+                    break
                 if not chunk:
                     break
                 yield chunk
         finally:
-            pump.cancel()
-            with contextlib.suppress(Exception):
-                await pump
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=3)
-            with contextlib.suppress(Exception):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await resp.aclose()
+            try:
+                pump.cancel()
+                # 取消的是 pump 自己：await 抛 CancelledError（BaseException，
+                # suppress(Exception) 拦不住）；不能让它跳过后面的清理，否则
+                # 并发位泄漏、子进程残留（2026-12-22 容器卡流自测踩到）
+                with contextlib.suppress(BaseException):
+                    await pump
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                with contextlib.suppress(BaseException):
+                    await resp.aclose()
+            finally:
+                _release()
 
-    log.info("[play] 格式需转码（%s → mp3 320k，transcode_mode=%s）",
+    log.info("[play] 格式需转码（%s → mp3 320k，transcode_mode=%s%s）",
              resp.headers.get("Content-Type", "?"),
-             CFG.get("transcode_mode", "auto"))
+             CFG.get("transcode_mode", "auto"),
+             f"，start={start:.1f}s" if start > 0 else "")
     return StreamingResponse(_gen(), media_type="audio/mpeg")
 
 
@@ -1529,38 +1876,50 @@ async def wizard_devices(request: Request):
 
 @app.get("/api/wizard/scan_fnmusic")
 async def scan_fnmusic():
-    """Step3a：自动扫描飞牛音乐服务（容器内经默认网关访问宿主）"""
-    hosts = [GATEWAY_IP, CFG.get("nas_ip", NAS_IP)]
-    candidates = [f"http://{h}:5666" for h in hosts if h]
-    candidates.append("http://localhost:5666")
-    found = []
-    seen = set()
+    """Step3a：自动扫描飞牛音乐服务（端口自动发现，3.8.7）。
+
+    不再写死 5666/5667：候选 = 已配置地址 + 环境/配置端口 + `/proc/net/tcp{,6}`
+    全部 LISTEN 端口（issue #9：用户改过飞牛网关端口后永远扫不到）。
+    """
+    from gateway_discovery import (candidate_urls, discover_gateways,
+                                   read_listen_ports, read_proc_net_dir)
+
+    hosts = []
+    for h in (GATEWAY_IP, CFG.get("nas_ip", NAS_IP), "127.0.0.1"):
+        h = (h or "").strip()
+        if h and h not in hosts:
+            hosts.append(h)
+    extra = []
+    env_port = os.getenv("FNMUSIC_GATEWAY_PORT", "").strip()
+    if env_port.isdigit():
+        extra.append(int(env_port))
+    cfg_port = str(CFG.get("fnmusic_gateway_port") or "").strip()
+    if cfg_port.isdigit():
+        extra.append(int(cfg_port))
+    listen_ports = read_listen_ports()
+    # 容器里 /proc/net 只看到容器自己的端口；宿主 /proc/net 若挂载进来
+    # （FNMUSIC_HOST_PROC_NET，例如 /host_proc_net）一并纳入候选
+    host_net = os.getenv("FNMUSIC_HOST_PROC_NET", "").strip()
+    if host_net and os.path.isdir(host_net):
+        for port in read_proc_net_dir(host_net):
+            if port not in listen_ports:
+                listen_ports.append(port)
+    endpoints = candidate_urls(
+        hosts, listen_ports,
+        configured=str(CFG.get("fnmusic_base_url") or ""),
+        extra_ports=extra,
+    )
+    scanned = [f"http://{h}:{p}" for h, p in endpoints]
     # follow_redirects=True + verify=False：fnOS 默认强制 HTTPS
     # （http://:5666 → 302 → https://:5667 自签证书）。不跟随重定向 +
     # 严格 TLS 校验时，强制 HTTPS 的 fnOS 永远扫不到（issue #5 复现）；
     # 本探测只读 initialization/state，不携带任何凭据，跟随重定向无泄漏风险。
     # trust_env=False：不继承容器里的 HTTP_PROXY（在线源代理），内网直连。
-    async with httpx.AsyncClient(timeout=5, follow_redirects=True,
+    async with httpx.AsyncClient(timeout=3, follow_redirects=True,
                                  verify=False, trust_env=False) as cli:
-        for url in candidates:
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            try:
-                r = await cli.get(f"{url}/music/api/v1/initialization/state")
-                if r.status_code == 200:
-                    body = r.json()
-                    if body.get("code") == 0 or "initialized" in body:
-                        # 跟随重定向后的最终源站（强制 HTTPS 时即 https://:5667），
-                        # 存这个地址 Wizard 第 3 步直接用，不必再吃一次 302
-                        final = urllib.parse.urlparse(str(r.url))
-                        resolved = f"{final.scheme}://{final.netloc}"
-                        if resolved not in found:
-                            found.append(resolved)
-            except Exception:
-                pass
-    return {"ok": True, "found": found, "scanned": candidates,
-            "gateway": GATEWAY_IP}
+        found = await discover_gateways(cli, endpoints)
+    return {"ok": True, "found": found, "scanned": scanned,
+            "gateway": GATEWAY_IP, "listen_ports": listen_ports[:20]}
 
 
 @app.post("/api/wizard/fnmusic")
@@ -1664,6 +2023,8 @@ async def xm_devices_state():
                 "cur_music": cur_name,
                 "cur_playlist": (getattr(info, "cur_playlist", "") or "").strip(),
                 "source_label": src_label,
+                # 3.8.7 三级模式：off / observe / takeover
+                "mode": XM.device_mode(did),
             })
     except Exception as e:  # noqa: BLE001
         log.warning("[ctrl] 读取设备状态失败: %s", e)
@@ -1762,6 +2123,10 @@ async def xm_device_cmd(request: Request):
                 return JSONResponse({"ok": False, "message": f"下发失败: {e}"},
                                     status_code=502)
             _CTRL_LAST[(did, action)] = time.time()
+            # 手动暂停/继续也是用户指令：更新 last_cmd 让「点播自然播完自动接播
+            # 收藏歌单」守护失效——否则按暂停后约 5 秒会被当成播完自动开播歌单
+            # （2026-12-22 实机自测 T10 踩到）
+            XM.last_cmd = f"[ctrl:{action}]"
             log.info("[ctrl] %s -> did=%s", action, did)
             return {"ok": True, "message": "已暂停" if action == "pause" else "已继续播放"}
 
@@ -1784,6 +2149,115 @@ async def xm_device_cmd(request: Request):
     asyncio.create_task(XM.do_check_cmd(did, query, ctrl_panel=True))
     log.info("[ctrl] 下发口令 %r -> did=%s (action=%s)", query, did, opvalue)
     return {"ok": True, "message": f"已下发（{opvalue}）"}
+
+
+# ---------------- 3.8.7：设备模式 / 型号接口双清单 / 观察记录 / 手动打断 ----------------
+@app.get("/api/xm/device_modes")
+async def xm_device_modes():
+    """每台已接管设备的三级模式：off 不接入 / observe 观察 / takeover 接管。"""
+    devices = getattr(getattr(XM, "device_manager", None), "devices", {}) or {}
+    out = []
+    for dev in devices.values():
+        info = getattr(dev, "device", None)
+        did = str(getattr(info, "did", "") or "")
+        if not did:
+            continue
+        out.append({"did": did, "name": getattr(info, "name", "") or "",
+                    "mode": XM.device_mode(did) if XM is not None else "takeover"})
+    return {
+        "ok": True,
+        "default_mode": str(CFG.get("default_device_mode") or "takeover"),
+        "modes": dict(CFG.get("device_modes") or {}),
+        "devices": out,
+        "observe_log": XM.observe_log() if XM is not None else [],
+    }
+
+
+@app.post("/api/xm/device_mode")
+async def xm_set_device_mode(request: Request):
+    """设置某台设备的模式（持久化到 bridge/config.json）。
+
+    - off：不接入（完全忽略口令，不打断音乐）
+    - observe：观察（只记录"会放什么"到观察记录，不出声）
+    - takeover：接管（默认）
+    """
+    data = await request.json()
+    did = str(data.get("did") or "").strip()
+    mode = str(data.get("mode") or "").strip().lower()
+    if not did:
+        return JSONResponse({"ok": False, "message": "缺少 did"}, status_code=400)
+    if mode not in ("off", "observe", "takeover"):
+        return JSONResponse({"ok": False, "message": "mode 只能是 off / observe / takeover"},
+                            status_code=400)
+    modes = dict(CFG.get("device_modes") or {})
+    modes[did] = mode
+    CFG["device_modes"] = modes
+    save_json(BRIDGE_CONFIG_FILE, CFG)
+    if XM is not None:
+        XM.device_modes = dict(modes)
+    log.info("[mode] did=%s 模式设为 %s", did, mode)
+    return {"ok": True, "did": did, "mode": mode}
+
+
+@app.get("/api/xm/play_api")
+async def xm_play_api_get():
+    return {
+        "ok": True,
+        "default_models": sorted(DEFAULT_MUSIC_API_MODELS),
+        "enabled": sorted(_music_api_prefs()[0]),
+        "disabled": sorted(_music_api_prefs()[1]),
+    }
+
+
+@app.post("/api/xm/play_api")
+async def xm_play_api_set(request: Request):
+    """用户双清单：显式启用 / 显式禁用（禁用优先），可对任意型号（含名单外新型号）。"""
+    data = await request.json()
+    enabled = _parse_models_field(data.get("enabled"))
+    disabled = _parse_models_field(data.get("disabled"))
+    # 互斥归一：同一型号同时出现在两边时以显式禁用为准
+    enabled -= disabled
+    CFG["music_api_models_enabled"] = sorted(enabled)
+    CFG["music_api_models_disabled"] = sorted(disabled)
+    save_json(BRIDGE_CONFIG_FILE, CFG)
+    log.info("[play-api] 双清单更新 enabled=%s disabled=%s",
+             sorted(enabled), sorted(disabled))
+    return {"ok": True, "enabled": sorted(enabled), "disabled": sorted(disabled)}
+
+
+def _parse_models_field(raw) -> set:
+    """把 {enabled:[...]}/字符串/逗号文本归一成型号集合。"""
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        raw = raw.replace("，", ",").replace("\n", ",").split(",")
+    return {norm_hw(x) for x in raw if norm_hw(x)}
+
+
+@app.post("/api/xm/interrupt")
+async def xm_interrupt(request: Request):
+    """手动打断指定音箱（两轮 pause→stop + 非零回执回读）——管理台/排障用。"""
+    data = await request.json()
+    did = str(data.get("did") or "").strip()
+    if not did or XM is None:
+        return JSONResponse({"ok": False, "message": "缺少 did"}, status_code=400)
+    dev = (getattr(getattr(XM, "device_manager", None), "devices", {}) or {}).get(did)
+    if dev is None:
+        return JSONResponse({"ok": False, "message": "设备不在接管列表"}, status_code=400)
+    mina = getattr(getattr(XM, "auth_manager", None), "mina_service", None)
+    if mina is None:
+        return JSONResponse({"ok": False, "message": "小米登录未就绪"}, status_code=400)
+    from native.interrupt import interrupt_speaker
+
+    res = await interrupt_speaker(
+        pause=lambda: mina.player_pause(dev.device_id),
+        stop=lambda: mina.player_stop(dev.device_id),
+        get_status=lambda: mina.player_get_status(dev.device_id),
+    )
+    log.info("[interrupt] 手动打断 did=%s %s", did, res)
+    # 手动打断同样算用户指令：让点播后的自动接播歌单守护失效
+    XM.last_cmd = "[interrupt]"
+    return {"ok": res["ok"], **res}
 
 
 # ---------------- 状态页与 UI ----------------

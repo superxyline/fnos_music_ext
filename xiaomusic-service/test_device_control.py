@@ -55,6 +55,10 @@ def test_device_cmd_pause_play_uses_mina_not_command_stop():
     # 小米；400ms 内同动作重复直接吞掉（不同动作不受影响）
     assert "_CTRL_LOCKS.setdefault(did, asyncio.Lock())" in body
     assert "_CTRL_LAST" in body and "< 0.4" in body
+    # 手动暂停也是用户指令：必须让「点播完自动接播歌单」守护失效，
+    # 否则暂停后 ~5s 被当成自然播完自动开播歌单（2026-12-22 实测）
+    assert 'XM.last_cmd = f"[ctrl:{action}]"' in body
+    assert 'XM.last_cmd = "[interrupt]"' in APP_PY
 
 
 def test_next_timer_lost_reference_race_patched():
@@ -116,9 +120,17 @@ def test_webui_control_card_wired():
 
 
 def test_cache_version_bumped():
-    # 改了 app.js/style.css 必须同步提高 ?v=（HANDOFF §3.5，3.8.3 缓存教训）
-    assert "app.js?v=3.8.5" in WEBUI_HTML
-    assert "style.css?v=3.8.5" in WEBUI_HTML
+    # 改了 app.js/style.css 必须同步提高 ?v=（HANDOFF §3.5，3.8.3 缓存教训）。
+    # 允许开发期先行 bump（不低于 VERSION），发版时再对齐。
+    import re
+
+    ver = tuple(int(x) for x in
+                (HERE.parent / "VERSION").read_text(encoding="utf-8").strip().split("."))
+    for res in ("app.js", "style.css"):
+        m = re.search(rf"{re.escape(res)}\?v=([0-9]+)\.([0-9]+)\.([0-9]+)", WEBUI_HTML)
+        assert m, f"{res} 缺少 ?v= 缓存版本参数"
+        got = tuple(int(g) for g in m.groups())
+        assert got >= ver, f"{res}?v={got} 低于 VERSION {ver}"
 
 
 def test_play_transcode_for_unsupported_formats():

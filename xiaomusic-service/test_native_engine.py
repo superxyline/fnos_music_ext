@@ -138,7 +138,7 @@ def test_bridge_serves_music_files_for_tts():
     assert "from fastapi.staticfiles import StaticFiles" in APP_PY
     start = APP_PY.index("async def lifespan(")
     end = APP_PY.index("app.router.lifespan_context", start)
-    assert '_app.mount("/music", StaticFiles(directory=str(MUSIC_DIR))' in APP_PY[start:end]
+    assert '_app.mount("/music", _MusicAccessStaticFiles(directory=str(MUSIC_DIR))' in APP_PY[start:end]
 
 
 def test_native_dispatch_matches_like_upstream():

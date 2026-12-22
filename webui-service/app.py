@@ -22,7 +22,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # /repo：复�
 from proxy.env_merge import (  # noqa: E402
     parse_env_file,
     preserve_user_comments,
+    recover_env_file,
     render_env,
     write_env_atomic,
 )
@@ -173,6 +174,14 @@ _PROVIDER_KEYS = set(PROVIDERS.values())
 # ------------------------------------------------------------------ .env 读写 --
 
 def read_env() -> dict[str, str]:
+    # 3.8.7：.env 被写坏/断电截成 0 字节时先从最近备份恢复（上游 3.4.0 #173）
+    try:
+        rec = recover_env_file(ENV_PATH)
+        if rec:
+            logger.warning(".env 缺失/损坏，已从备份恢复: %s（损坏原件: %s）",
+                           rec.get("restored"), rec.get("corrupt") or "无")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("env recover failed: %s", exc)
     kv, _ = parse_env_file(ENV_PATH)
     return dict(kv)
 
@@ -1244,13 +1253,137 @@ async def direct_search(request: Request, keyword: str = Query(..., min_length=1
     return {"ok": True, "keyword": keyword, "items": items, "errors": data.get("errors") or {}}
 
 
+# ---- 302 直连失败的自动回退（3.8.7，fork gzywd 方案）----
+_DIRECT_HITS: dict[str, list[float]] = {}
+_DIRECT_FALLBACK_WINDOW_S = 8.0
+
+
+def _direct_should_fallback(sid: str, proxy_flag: bool) -> bool:
+    """是否改走 NAS 中转（而不是 302 直链）。
+
+    - 显式 `proxy=1`：直接中转（不支持 302 的播放器）；
+    - 同一 id 在 8 秒内被再次请求：上次 302 出去的 CDN 直链客户端没拿到音频
+      （不跟重定向/被拒/断流），再给 302 只会继续失败 —— 本次直接中转字节流。
+    """
+    now = time.time()
+    hist = [t for t in _DIRECT_HITS.get(sid, []) if now - t <= _DIRECT_FALLBACK_WINDOW_S]
+    fallback = bool(proxy_flag) or len(hist) >= 1
+    hist.append(now)
+    _DIRECT_HITS[sid] = hist[-8:]
+    if len(_DIRECT_HITS) > 500:
+        for key in list(_DIRECT_HITS)[:200]:
+            _DIRECT_HITS.pop(key, None)
+    return fallback
+
+
+async def _direct_resolve_url(client, src: str, sid: str, rest: str, quality: str) -> str:
+    """解析在线曲目的源站直链（302 目标）。失败抛 HTTPException。"""
+    if src == "netease":
+        if not rest.isdigit():
+            raise HTTPException(status_code=400, detail=f"invalid netease id {rest!r}")
+        params = {"quality": quality} if quality else {}
+        resp = await client.get(f"{CONF['musicbox_url']}/api/v1/song/{rest}/url",
+                                params=params, timeout=25)
+        data = _resp_json(resp)
+        url = str(((data or {}).get("data") or {}).get("url") or "")
+        if not url:
+            raise HTTPException(status_code=404, detail="netease 无可播直链")
+        return url
+    if src == "lx":
+        params = {"id": sid}
+        if quality:
+            params["quality"] = quality
+        resp = await client.get(f"{CONF['lx_url']}/api/v1/track/url",
+                                params=params, timeout=30)
+        data = _resp_json(resp)
+        url = str(((data or {}).get("data") or {}).get("url") or "")
+        if not url:
+            raise HTTPException(status_code=404,
+                                detail=str((data or {}).get("error") or "lx 无可播直链"))
+        return url
+    # musicdl 平台（kuwo/migu/bilibili 及其他注册平台）
+    params = {"id": sid}
+    if quality:
+        params["quality"] = quality
+    resp = await client.get(f"{CONF['musicdl_url']}/stream", params=params,
+                            follow_redirects=False, timeout=30)
+    if resp.status_code in (301, 302, 307, 308):
+        location = resp.headers.get("location") or ""
+        if location:
+            return location
+    detail = "musicdl 未返回直链"
+    try:
+        body = resp.json()
+        if isinstance(body, dict) and body.get("detail"):
+            detail = str(body["detail"])[:200]
+    except Exception:  # noqa: BLE001
+        pass
+    raise HTTPException(status_code=502, detail=detail)
+
+
+def _relay_stream(upstream):
+    """把上游字节流原样回给播放器（保留 206/Range/Content-Range 语义）。"""
+    async def _iter():
+        try:
+            async for chunk in upstream.aiter_bytes():
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                await upstream.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+    headers = {}
+    for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+        v = upstream.headers.get(h)
+        if v:
+            headers[h] = v
+    headers.setdefault("Cache-Control", "no-store")
+    return StreamingResponse(_iter(), status_code=upstream.status_code, headers=headers)
+
+
+async def _direct_relay(request: Request, src: str, sid: str, rest: str, quality: str):
+    """NAS 中转（302 直连失败回退）：由服务器拉源站字节流回给播放器。"""
+    client = get_http(request)
+    rng = request.headers.get("range")
+    try:
+        headers = {"Range": rng} if rng else {}
+        stream_timeout = httpx.Timeout(10.0, read=60.0)
+        if src in ("netease", "lx"):
+            url = await _direct_resolve_url(client, src, sid, rest, quality)
+            upstream = await client.send(
+                client.build_request("GET", url, headers=headers, timeout=stream_timeout),
+                stream=True, follow_redirects=True)
+        else:
+            params = {"id": sid, "proxy": "true"}
+            if quality:
+                params["quality"] = quality
+            upstream = await client.send(
+                client.build_request("GET", f"{CONF['musicdl_url']}/stream",
+                                     params=params, headers=headers, timeout=stream_timeout),
+                stream=True)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"中转取流失败: {type(exc).__name__}")
+    if upstream.status_code >= 400:
+        await upstream.aclose()
+        raise HTTPException(status_code=upstream.status_code,
+                            detail=f"源站返回 {upstream.status_code}")
+    logger.info("直链回退 NAS 中转: id=%s src=%s range=%s", sid, src, rng or "-")
+    return _relay_stream(upstream)
+
+
 @app.get("/direct")
 async def direct(request: Request, id: str = Query(..., min_length=1),
-                 token: str = "", quality: str = ""):
-    """在线歌曲 302 直链：外部播放器（车机/电视/手机播放器）直接播 NAS 在线曲库。
+                 token: str = "", quality: str = "", proxy: int = 0):
+    """在线歌曲直链输出：默认 302 到源站 CDN；失败后自动回退 NAS 中转。
 
     id 形态："kuwo:123"（musicdl 平台）、"netease:123"、"lx:kg:xxx"，
     均兼容 "online:" 前缀。返回 302 到源站 CDN 直链（有时效签名，天然限泄漏窗口）。
+    3.8.7：同一 id 8 秒内再次被请求（播放器跟了 302 没拿到音频）或显式
+    `proxy=1` 时改为 NAS 中转字节流（200/206，支持 Range）。
     """
     _check_direct_token(token)
     sid = id.strip()
@@ -1260,52 +1393,13 @@ async def direct(request: Request, id: str = Query(..., min_length=1),
     src = src.strip().lower()
     rest = rest.strip()
     client = get_http(request)
+    if _direct_should_fallback(sid, bool(proxy)):
+        return await _direct_relay(request, src, sid, rest, quality)
     try:
-        if src == "netease":
-            if not rest.isdigit():
-                raise HTTPException(status_code=400, detail=f"invalid netease id {rest!r}")
-            params = {"quality": quality} if quality else {}
-            resp = await client.get(f"{CONF['musicbox_url']}/api/v1/song/{rest}/url",
-                                    params=params, timeout=25)
-            data = _resp_json(resp)
-            url = str(((data or {}).get("data") or {}).get("url") or "")
-            if not url:
-                raise HTTPException(status_code=404, detail="netease 无可播直链")
-            return RedirectResponse(url, status_code=302)
-        if src == "lx":
-            params = {"id": sid}
-            if quality:
-                params["quality"] = quality
-            resp = await client.get(f"{CONF['lx_url']}/api/v1/track/url",
-                                    params=params, timeout=30)
-            data = _resp_json(resp)
-            url = str(((data or {}).get("data") or {}).get("url") or "")
-            if not url:
-                raise HTTPException(status_code=404,
-                                    detail=str((data or {}).get("error") or "lx 无可播直链"))
-            return RedirectResponse(url, status_code=302)
-        # musicdl 平台（kuwo/migu/bilibili 及其他注册平台）
-        params = {"id": sid}
-        if quality:
-            params["quality"] = quality
-        resp = await client.get(f"{CONF['musicdl_url']}/stream", params=params,
-                                follow_redirects=False, timeout=30)
-        if resp.status_code in (301, 302, 307, 308):
-            location = resp.headers.get("location") or ""
-            if location:
-                return RedirectResponse(location, status_code=302)
-        detail = "musicdl 未返回直链"
-        try:
-            body = resp.json()
-            if isinstance(body, dict) and body.get("detail"):
-                detail = str(body["detail"])[:200]
-        except Exception:  # noqa: BLE001
-            pass
-        raise HTTPException(status_code=502, detail=detail)
-    except HTTPException:
-        raise
+        url = await _direct_resolve_url(client, src, sid, rest, quality)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"音源服务不可达: {exc}") from exc
+    return RedirectResponse(url, status_code=302)
 
 
 # ------------------------------------------------- 公共歌单发现（反代 musicbox） --
@@ -1685,6 +1779,43 @@ async def api_xiaomusic_device_cmd(request: Request):
     body = await request.json()
     return await _xm_proxy(request, "POST", "/api/xm/device_cmd", body=body,
                            timeout=15.0)
+
+
+# ---- 3.8.7：设备三级模式 / 型号接口双清单 / 观察记录 / 手动打断 ----
+
+@app.get("/api/xiaomusic/device_modes")
+async def api_xiaomusic_device_modes(request: Request):
+    """每台设备的三级模式（off 不接入 / observe 观察 / takeover 接管）+ 观察记录。"""
+    return await _xm_proxy(request, "GET", "/api/xm/device_modes", timeout=10.0)
+
+
+@app.post("/api/xiaomusic/device_mode")
+async def api_xiaomusic_device_mode(request: Request):
+    """设置某台设备的模式（持久化到 bridge/config.json）。"""
+    body = await request.json()
+    return await _xm_proxy(request, "POST", "/api/xm/device_mode", body=body,
+                           timeout=10.0)
+
+
+@app.get("/api/xiaomusic/play_api")
+async def api_xiaomusic_play_api_get(request: Request):
+    """Music API 型号双清单（默认 22 型号 + 显式启用 / 显式禁用）。"""
+    return await _xm_proxy(request, "GET", "/api/xm/play_api", timeout=10.0)
+
+
+@app.post("/api/xiaomusic/play_api")
+async def api_xiaomusic_play_api_set(request: Request):
+    body = await request.json()
+    return await _xm_proxy(request, "POST", "/api/xm/play_api", body=body,
+                           timeout=10.0)
+
+
+@app.post("/api/xiaomusic/interrupt")
+async def api_xiaomusic_interrupt(request: Request):
+    """手动打断指定音箱（两轮 pause→stop + 非零回执回读）。"""
+    body = await request.json()
+    return await _xm_proxy(request, "POST", "/api/xm/interrupt", body=body,
+                           timeout=25.0)
 
 
 @app.post("/api/xiaomusic/sync")

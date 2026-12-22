@@ -21,10 +21,12 @@ analytics / js_plugin_manager / do_tts / handle_fatal_error / add_singer_song
   切换引擎不丢登录态与设备选择
 """
 import asyncio
+import contextlib
 import logging
 import random
 import re
 import time
+from collections import deque
 from pathlib import Path
 
 from xiaomusic.auth import AuthManager
@@ -49,6 +51,10 @@ from .qrlogin import QRLogin
 
 # 歌手合辑临时歌单名前缀（下划线开头：不会被用户口令/歌单模糊匹配命中）
 SINGER_PLAYLIST_PREFIX = "__singer__"
+
+# 闲聊断点标记有效期：小爱回答结束后设备重新请求 /play?guid=... 的时间窗
+_CHAT_MARK_TTL_S = 180.0
+_RESUME_AHEAD_S = 1.5
 
 
 class _AnalyticsStub:
@@ -86,6 +92,17 @@ class NativeCore:
         self.last_played_title = ""
         self.last_played_at = 0.0
         self.bridge = None
+        # 每设备三级模式（3.8.7）：off=不接入 / observe=观察（只记不出声）/ takeover=接管。
+        # 由桥接从 bridge/config.json 注入；未配置取默认（默认 takeover 兼容旧行为）
+        self.device_modes: dict = {}
+        self.default_device_mode = "takeover"
+        self._observe_log: deque = deque(maxlen=30)
+        # 闲聊后断点续播：did → task
+        self._chat_resume_tasks: dict = {}
+        # 闲聊断点标记：did → {guid, start, at, applied}。X4B 等设备被小爱回答
+        # 打断后会自己重新请求同一首 /play?guid=...（无 start → 从头放）；桥接
+        # 在 /play 里按这个断点转码（见 app.play 与 chat_resume_start）
+        self._chat_marks: dict = {}
 
         # 组件装配（顺序照搬 XiaoMusic.__init__ 中与本方案相关的部分）
         self.device_manager = DeviceManager(config=cfg, log=log, xiaomusic=self)
@@ -330,6 +347,17 @@ class NativeCore:
 
     async def do_check_cmd(self, did="", query="", ctrl_panel=True, **kwargs):
         self.last_cmd = query
+        # 任何新口令都取消上一轮的闲聊续播守护（用户主动操作优先）
+        self._cancel_chat_resume(did)
+        # 新口令也作废上一轮闲聊断点（避免新歌/重播被误按旧断点起播）
+        self._chat_marks.pop(did, None)
+        mode = self.device_mode(did)
+        if mode == "off":
+            self.log.info("[mode] 不接入 did=%s query=%r 忽略", did, query)
+            return
+        if mode == "observe":
+            self._observe(did, query)
+            return
         try:
             await self.dispatcher.dispatch(did, query, ctrl_panel)
         except Exception as e:  # noqa: BLE001
@@ -337,6 +365,178 @@ class NativeCore:
             # 从此收不到任何口令、管理台也不再更新"正在播放"（2026-11-25
             # 实测：歌单名匹配 IndexError 直接打死轮询）。只记日志，继续轮询。
             self.log.warning("[native] 口令处理异常 query=%r: %s", query, e, exc_info=True)
+
+    # ---------------- 每设备三级模式（3.8.7） ----------------
+
+    def device_mode(self, did: str) -> str:
+        """设备模式：off=不接入 / observe=观察 / takeover=接管（默认，兼容旧行为）。"""
+        mode = str(self.device_modes.get(did) or self.default_device_mode or "takeover").lower()
+        return mode if mode in ("off", "observe", "takeover") else "takeover"
+
+    def _observe(self, did: str, query: str) -> None:
+        """观察模式：只记录"如果接管会做什么"，不出声、不打断正在放的歌。"""
+        from .keywords import STOP_HINT_RE
+
+        dev = self.device_manager.devices.get(did)
+        would = ""
+        try:
+            if dev is not None:
+                op, arg = self.dispatcher.match_cmd(dev, query, True)
+                if op:
+                    would = f"{op}({arg})" if arg else op
+                elif STOP_HINT_RE.search(query):
+                    would = "stop-hint（口语停止兜底）"
+        except Exception as e:  # noqa: BLE001
+            would = f"match-error:{type(e).__name__}"
+        cur = ""
+        try:
+            cur = dev.get_cur_music() if dev is not None else ""
+        except Exception:  # noqa: BLE001
+            pass
+        self._observe_log.append(
+            {"at": time.time(), "did": did, "query": query, "would": would, "cur": cur}
+        )
+        self.log.info(
+            "[observe] did=%s query=%r would=%s cur=%r（观察模式，不执行）",
+            did, query, would, cur,
+        )
+
+    def observe_log(self) -> list:
+        return list(self._observe_log)
+
+    # ---------------- 闲聊后断点续播（3.8.7） ----------------
+
+    def _cancel_chat_resume(self, did: str) -> None:
+        task = self._chat_resume_tasks.pop(did, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _current_url(self, dev) -> str:
+        if dev is None:
+            return ""
+        try:
+            name = (dev.get_cur_music() or "").strip()
+            if not name:
+                return ""
+            lib = getattr(self, "music_library", None)
+            return str((getattr(lib, "all_music", {}) or {}).get(name) or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def note_unmatched(self, did: str, query: str) -> None:
+        """未匹配到任何指令（=和小爱闲聊）：正在播我们的歌时，安排聊完后断点续播。"""
+        dev = self.device_manager.devices.get(did)
+        if dev is None or not getattr(dev, "is_playing", False):
+            return
+        if not self._current_url(dev):
+            return
+        self._cancel_chat_resume(did)
+        # 记断点（2026-12-22 实测 X4B）：小爱回答把音乐打断后，不少设备会自己
+        # 重新请求 /play?guid=...（不带 start），播放器从头拉流 → 用户听到歌
+        # “又从头了”。这里在识别到闲聊时就记下当前曲目与已播秒数，/play 重取流
+        # 命中同一 guid 时直接从断点前 1.5s 起转（见 chat_resume_start）。
+        try:
+            guid, _name = self.current_play_guid(did)
+        except Exception:  # noqa: BLE001
+            guid = ""
+        if guid:
+            try:
+                elapsed = float(dev.get_offset_duration()[0] or 0.0)
+            except Exception:  # noqa: BLE001
+                elapsed = 0.0
+            self._chat_marks[did] = {
+                "guid": guid,
+                "start": max(0.0, elapsed - _RESUME_AHEAD_S),
+                "at": time.time(),
+                "applied": False,
+            }
+            self.log.info("[resume] 记录闲聊断点 did=%s guid=%s 已播=%.1fs 重播起点=%.1fs",
+                          did, guid[:40], elapsed, self._chat_marks[did]["start"])
+        try:
+            task = asyncio.create_task(self._chat_resume(did, query))
+        except RuntimeError:
+            return
+        self._chat_resume_tasks[did] = task
+
+    def chat_resume_start(self, guid: str) -> "tuple[str, float]":
+        """设备闲聊后重取流是否命中断点：返回 (did, 起播秒)；未命中 ("", 0.0)。"""
+        if not guid:
+            return "", 0.0
+        now = time.time()
+        for did, m in list(self._chat_marks.items()):
+            if now - float(m.get("at") or 0.0) > _CHAT_MARK_TTL_S:
+                self._chat_marks.pop(did, None)
+                continue
+            if str(m.get("guid") or "") == str(guid):
+                return did, max(0.0, float(m.get("start") or 0.0))
+        return "", 0.0
+
+    async def apply_chat_resume_start(self, did: str, start: float) -> None:
+        """设备按断点重取流后修正桥接计时，避免下一首定时器按原起点提前切歌。"""
+        dev = self.device_manager.devices.get(did)
+        if dev is None:
+            return
+        m = self._chat_marks.get(did) or {}
+        if m.get("applied"):
+            return
+        m["applied"] = True
+        self._chat_marks[did] = m
+        start = max(0.0, float(start or 0.0))
+        try:
+            dev._start_time = time.time() - start
+            dev._paused_time = 0.0
+        except Exception:  # noqa: BLE001
+            return
+        dur = float(getattr(dev, "_duration", 0) or 0)
+        if dur > 0:
+            remain = max(5.0, dur - start)
+            with contextlib.suppress(Exception):
+                await dev.set_next_music_timeout(remain)
+            self.log.info("[resume] 重取流按断点 %.1fs 起播，下一首定时器重建为剩余 %.0fs did=%s",
+                          start, remain, did)
+
+    async def _chat_resume(self, did: str, query: str) -> None:
+        from .resume import resume_after_chat
+
+        dev = self.device_manager.devices.get(did)
+        mina = getattr(self.auth_manager, "mina_service", None)
+        if dev is None or mina is None:
+            return
+        device_id = getattr(dev, "device_id", None)
+
+        async def _play(url: str, name: str) -> None:
+            await dev.play_one_url(device_id, url, name)
+            m = re.search(r"[?&]start=([0-9.]+)", url)
+            if m:
+                # 对齐服务端计时：进度从 start 开始，后续下一曲定时器按剩余时长重建
+                start = float(m.group(1))
+                dev._start_time = time.time() - start
+                dev._paused_time = 0.0
+                remain = max(5.0, float(getattr(dev, "_duration", 0) or 0) - start)
+                with contextlib.suppress(Exception):
+                    await dev.set_next_music_timeout(remain)
+
+        def _elapsed() -> float:
+            try:
+                off, _dur = dev.get_offset_duration()
+                return float(off or 0)
+            except Exception:  # noqa: BLE001
+                return 0.0
+
+        try:
+            res = await resume_after_chat(
+                query=query,
+                is_playing=lambda: bool(getattr(dev, "is_playing", False)),
+                get_status=lambda: mina.player_get_status(device_id),
+                elapsed=_elapsed,
+                current=lambda: (str(dev.get_cur_music() or ""), self._current_url(dev)),
+                play=_play,
+            )
+            self.log.info("[resume] 闲聊后续播判定 %s did=%s query=%r", res, did, query)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.log.warning("[resume] 续播守护异常: %s", e)
 
     async def reset_timer_when_answer(self, answer_length, did):
         dev = self.device_manager.devices.get(did)

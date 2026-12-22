@@ -2027,7 +2027,7 @@ function xmCtrlRender(devs, ds) {
     }
     return;
   }
-  const keys = list.map((d) => d.did).join(",");
+  const keys = list.map((d) => `${d.did}:${d.mode || "takeover"}`).join(",");
   if (keys !== xmCtrlKeys) {
     xmCtrlKeys = keys;
     box.innerHTML = list.map((d) => `
@@ -2037,6 +2037,11 @@ function xmCtrlRender(devs, ds) {
           <div class="hw">${escapeHtml(d.hardware || "未知型号")}<span class="xm-ctrl-status" data-did="${escapeHtml(d.did)}"></span></div>
         </div>
         <div class="xm-ctrl-ops">
+          <select class="input xm-ctrl-mode" data-did="${escapeHtml(d.did)}" title="设备模式：接管 / 观察（只记录不出声）/ 不接入">
+            <option value="takeover">接管</option>
+            <option value="observe">观察</option>
+            <option value="off">不接入</option>
+          </select>
           <button class="btn xm-ctrl-toggle" data-did="${escapeHtml(d.did)}">暂停</button>
           <input class="input xm-ctrl-query" data-did="${escapeHtml(d.did)}" placeholder="指令，如 下一首 / 音量50 / 播放晴天">
           <button class="btn xm-ctrl-send" data-did="${escapeHtml(d.did)}">发送</button>
@@ -2046,12 +2051,16 @@ function xmCtrlRender(devs, ds) {
       el.addEventListener("click", () => xmCtrlToggle(el.dataset.did)));
     $$("#xm-ctrl-list .xm-ctrl-send").forEach((el) =>
       el.addEventListener("click", () => xmCtrlSend(el.dataset.did)));
+    $$("#xm-ctrl-list .xm-ctrl-mode").forEach((el) =>
+      el.addEventListener("change", () => xmCtrlSetMode(el.dataset.did, el.value)));
     $$("#xm-ctrl-list .xm-ctrl-query").forEach((el) =>
       el.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter") { ev.preventDefault(); xmCtrlSend(el.dataset.did); }
       }));
   }
   list.forEach((d) => {
+    const modeEl = box.querySelector(`.xm-ctrl-mode[data-did="${CSS.escape(d.did)}"]`);
+    if (modeEl && document.activeElement !== modeEl) modeEl.value = d.mode || "takeover";
     const sEl = box.querySelector(`.xm-ctrl-status[data-did="${CSS.escape(d.did)}"]`);
     if (sEl) {
       const name = (d.cur_music || "").trim();
@@ -2081,6 +2090,20 @@ async function xmCtrlSend(did) {
   const query = input.value.trim();
   if (!query) { xmMsg("#xm-ctrl-msg", "err", "请输入指令"); return; }
   await xmCtrlPost({ did, query }, null, input);
+}
+
+async function xmCtrlSetMode(did, mode) {
+  const msg = "#xm-ctrl-msg";
+  try {
+    await api("/api/xiaomusic/device_mode", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ did, mode }),
+    });
+    const label = { takeover: "接管", observe: "观察（只记录不出声）", off: "不接入" }[mode] || mode;
+    xmMsg(msg, "ok", `设备模式已设为：${label}`);
+  } catch (exc) {
+    xmMsg(msg, "err", exc.message || exc);
+  }
 }
 
 async function xmCtrlPost(payload, btn, input) {

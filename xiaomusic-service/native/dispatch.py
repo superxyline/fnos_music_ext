@@ -172,6 +172,13 @@ class CommandDispatcher:
             if await self._stop_fallback(device, query):
                 return
             self.log.info("[native] 未匹配到指令: %r", query)
+            # 和小爱闲聊（未匹配口令）：若正在播我们的歌，安排聊完后断点续播（3.8.7）
+            hook = getattr(self.core, "note_unmatched", None)
+            if hook is not None:
+                try:
+                    hook(did, query)
+                except Exception as e:  # noqa: BLE001
+                    self.log.debug("[native] 续播登记失败: %s", e)
             return
         # 执行前先停小爱，避免播放"不支持"提示
         try:

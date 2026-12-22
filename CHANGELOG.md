@@ -5,6 +5,29 @@
 
 > 以下 v2.3.1 起为本仓库（superxyline 二次开发版）的增量变更；v2.3.0 及之前为上游 javycoder/fnos_music_ext 的变更。
 
+## [3.8.7] - 2026-12-22
+
+### 新增
+
+- **每设备三级模式**（3.8.7）：`off` 不接入（完全忽略口令、不打断音乐）/ `observe` 观察（只记录"会放什么"到观察记录，不出声）/ `takeover` 接管（默认，兼容旧行为）。按 did 持久化在 `bridge/config.json`；`GET /api/xm/device_modes`、`POST /api/xm/device_mode`（管理台转 `/api/xiaomusic/*`），设备控制卡片每台加模式下拉；观察记录在 `device_modes` 的 `observe_log`（最近 30 条）。
+- **Music API 型号名单 8 → 22 + 用户双清单**（3.8.7）：默认名单补齐 X8S、OH11、LX04、L05B/L05C/LX06、L06A、X08A、X10A、L15A、L16A、L17A、K03、QH2P（源：songloft-plugin-miot；Pro/Sound 固件只认 `player_play_music`，走直链就「日志 Playing 但无声」）。优先级：显式禁用 > 显式启用 > 全局 `use_music_api/continue_play` > 默认表；`GET/POST /api/xm/play_api` 读写（管理台转 `/api/xiaomusic/play_api`）；`audio_id` 解析与播放接口共用同一判定。
+- **K03 预停**（3.8.7）：K03（儿童版）直收 REPLACE_ALL 只停旧播不拉新流——走 Music API 前先 `player_pause → player_stop` 预停，顺序在 `_get_audio_id`（曲目/歌词查询）之后、推流之前。
+- **两轮 pause→stop 打断**（3.8.7，songloft interrupt-answer）：`force_stop_xiaoai` 改为两轮（间隔 600ms，`FNMUSIC_INTERRUPT_ROUNDS` 可调 1~4）；`player_stop` 回执非零时回读最多两次新状态（700ms 间隔），出现 `0/2/3` 才算停。另加 `POST /api/xm/interrupt` 手动打断。
+- **闲聊后断点续播**（3.8.7）：未匹配任何口令的对话（和小爱闲聊）后，等小爱说完（字数/5+1.5s，最长 15s；每 0.9s 读一次设备状态，空闲即提前收手），若设备已停则从断点前 1.5 秒重推当前曲目；`/play` 新增 `start=<秒>`（ffmpeg `-ss` 起转）。用户主动口令/暂停/停止会取消续播守护。
+- **`.env` 断电恢复**（3.8.7，对齐上游 3.4.0 #173）：原子写增加 fsync（临时文件+目录），替换前先备份非空旧值为 `.env.bak`；`.env` 缺失 / 零字节 / 无有效键时从最近可用备份（`.env.bak` / `.env.webui.bak` / `.env.merge.bak`）恢复，并把损坏原件另存 `.env.corrupt.<ts>`。代理热重载/watch 循环与管理台 `read_env()` 均接入。
+- **网关端口自动发现**（3.8.7，issue #9）：向导扫描不再写死 5666/5667——候选 = 已配置地址 → 环境/配置端口（`FNMUSIC_GATEWAY_PORT` / `fnmusic_gateway_port`）→ 默认 5666/5667 → `/proc/net/tcp{,6}` 全部 LISTEN 端口（上限 128，并发 24，单次 1.2s）；仍以 `initialization/state` 的 200+JSON+code 特征命中。
+- **302 直链失败自动回退 NAS 中转**（3.8.7，fork gzywd）：`GET /direct` 同一 id 在 8 秒内第二次被请求（播放器跟 302 没拿到音频）或显式 `proxy=1` 时，改为 NAS 中转字节流（musicdl `proxy=true` / 源站直链反代，保留 Range/206）。
+
+### 修复
+
+- **转码清理不再漏放并发位**（3.8.7 自测修复）：`_gen` 结束时 `pump.cancel()` 后 `await pump` 抛的是 `CancelledError`（`BaseException`，`suppress(Exception)` 拦不住），会跳过后面的 kill/关流/`_release()`——客户端中途断开或上游卡流时并发位泄漏，两路之后所有转码都排队超时退回直通。改为 `suppress(BaseException)` 并用 `try/finally` 保证 `_release()` 必执行、kill 后补一次 wait 回收子进程。容器内真 ffmpeg 自测：正常 FLAC→mp3 41.8KB / 卡流 1.0s 释放且并发位归还 / 并发占满 0.5s 退回直通。
+- **设备离线不再把整个小米账号登出**（3.8.7 自测修复）：上游 xiaomusic 0.6.1 的登录自愈把**任何** `mi_request` 异常都当成登录失效——实测一台小爱离线（`device offline` code 608）即触发：用 `auth.json` 旧 passToken 重登 → 失败 → 清空 `.mi.token`（刚轮换的新 token 丢失），整账号登出。新增 `native/authfix.py` 护栏（启动时替换 `AuthManager._patch_account`）：仅鉴权类错误（Login failed / Auth error / 401 / 70016 等）才重登；**调用前**快照 token 与 `.mi.token`，任何异常先回滚（`MiAccount` 内部 login 失败会先置空 token/删文件再抛），且不清 cookie jar（清掉会打断依赖它的对话轮询）；重登失败有冷却（`FNMUSIC_AUTH_RECOVER_COOLDOWN` 默认 120s）；**不改写 `auth.json`**——实测把登录响应里的 passToken 回写会让下次重启重登撞小米 70016，QR 写入的 auth.json 才可跨重启复用。新增 `test_auth_guard.py` 6 例。
+- **按钮暂停不再被当成「播完」自动接播歌单**（3.8.7 实测修复）：点歌后点「暂停」，`dev.is_playing` 被置 False，已有的「点播自然播完且无新指令 → 自动接播收藏随机歌单」守护在 5 秒内误判为自然播完，自己开始放随机歌单（实机自测：「播放晴天」暂停后自动开始「认真的雪」）。修复：`/api/xm/device_cmd` 的 pause/play 动作与 `/api/xm/interrupt` 都更新 `XM.last_cmd`，让自动接播守护失效；自然播完行为不变。
+- **闲聊后续播不再从头放**（3.8.7 实测修复）：家庭屏 mini（X4B）播《枫》时问「今天天气怎么样」，续播守护 3 秒后读到 status=1（小爱尚未抢麦），按「仍在播」提前退出；随后小爱回答把音乐打断，回答完设备**自己重新请求 `/play?guid=…`**（不带 start）——服务端从头转码，用户听到「歌又从头了」。修复：`note_unmatched` 识别到闲聊就记断点（当前曲 guid + 已播秒数，`_chat_marks`）；`/play` 收到局域网设备对同一 guid 的无 start 重取流时，直接用 `ffmpeg -ss` 从断点前 1.5 秒起转，并重建下一首定时器（新口令清掉旧断点，标记 180 秒过期）。
+- **转码卡住/超时立刻放开**（3.8.7，trackferry 1.28）：`/play` ffmpeg 转码加空闲超时（`FNMUSIC_TRANSCODE_IDLE_TIMEOUT` 默认 20s）、总时限（`FNMUSIC_TRANSCODE_MAX_SECONDS` 默认 900s）、并发上限（`FNMUSIC_TRANSCODE_CONCURRENCY` 默认 2，排队等 `FNMUSIC_TRANSCODE_QUEUE_TIMEOUT` 10s 超时退回直通；`_pump` 写 stdin 同样带超时），任何超时都立刻杀 ffmpeg、关上游、释放并发位。
+- **L05B 等型号 TTS 播报在出声前被误判结束**（3.8.7，trackferry #81）：edge-tts 回退路径改为等 `/music/<tmp>.mp3` 被设备真正取流（`/music` 静态访问记录）后才起 `duration+2` 播报计时；等待期（`FNMUSIC_TTS_TAKEOFF_WAIT` 默认 2.5s）内没来取流就换另一种推送接口（`music_api ↔ url`）重推一次，成功则记住该型号可用接口（`bridge/tts_api.json`），下次直接用。
+- 修正 `test_cache_version_bumped`：改为与 `VERSION` 比较（允许开发期先行 bump），不再硬编码旧版本号。
+
 ## [3.8.6] - 2026-12-13
 
 ### 修复

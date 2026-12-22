@@ -17,10 +17,12 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 _LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
@@ -191,17 +193,129 @@ def preserve_user_comments(
     return out
 
 
+def _fsync_dir(directory) -> None:
+    """把目录项变更刷到盘（POSIX）；Windows 上不支持会静默跳过。"""
+    try:
+        fd = os.open(str(directory or "."), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def write_env_atomic(path: str | Path, content: str, mode: int = 0o600) -> None:
+    """原子落盘 .env（3.8.7 加固，对齐上游 3.4.0 #173）。
+
+    - 先备份当前非空文件为 `<name>.bak`（mode 0600），供断电/截断后恢复；
+    - 写临时文件 → flush + fsync 真的刷到盘 → os.replace 替换 → fsync 目录，
+      避免 NAS 异常断电留下 0 字节 .env。
+    """
     path = Path(path)
+    try:
+        if path.exists():
+            cur = path.read_bytes()
+            if cur.strip():
+                bak = path.with_name(path.name + ".bak")
+                btmp_fd, btmp_name = tempfile.mkstemp(
+                    dir=str(path.parent or "."), prefix=".env.bak.")
+                try:
+                    with os.fdopen(btmp_fd, "wb") as bf:
+                        bf.write(cur)
+                        bf.flush()
+                        os.fsync(bf.fileno())
+                    os.chmod(btmp_name, mode)
+                    os.replace(btmp_name, str(bak))
+                finally:
+                    if os.path.exists(btmp_name):
+                        os.unlink(btmp_name)
+    except OSError:
+        pass
     tmp_fd, tmp_name = tempfile.mkstemp(dir=str(path.parent or "."), prefix=".env.merge.")
     try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8", newline="") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp_name, mode)
         os.replace(tmp_name, str(path))
+        _fsync_dir(path.parent)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
+
+
+def _env_text_has_keys(text: str) -> bool:
+    """文本里是否至少有一个 KEY=VALUE 行（排除只有注释/空白的损坏内容）。"""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            return True
+    return False
+
+
+def _env_backup_candidates(path: Path) -> "list[Path]":
+    """同目录下的 .env 备份候选，按修改时间从新到旧（排除 .corrupt*）。"""
+    out: list[Path] = []
+    for name in (path.name + ".bak", path.name + ".webui.bak", path.name + ".merge.bak"):
+        cand = path.with_name(name)
+        if cand.is_file():
+            out.append(cand)
+    try:
+        for cand in path.parent.glob(path.name + ".bak.*"):
+            if cand.is_file() and ".corrupt." not in cand.name:
+                out.append(cand)
+    except OSError:
+        pass
+    out.sort(key=lambda c: c.stat().st_mtime, reverse=True)
+    return out
+
+
+def recover_env_file(path: str | Path, *, mode: int = 0o600) -> "dict | None":
+    """`.env` 缺失 / 零字节 / 无有效键时，从最近一份可用备份恢复。
+
+    返回 {"restored": 备份路径, "corrupt": 损坏原件路径或 None}；
+    文件正常或没有可用备份时返回 None（不抛异常）。
+    """
+    p = Path(path)
+    if p.exists():
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            return None
+        if raw.strip():
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = ""
+            if _env_text_has_keys(text):
+                return None
+    for cand in _env_backup_candidates(p):
+        try:
+            data = cand.read_bytes()
+        except OSError:
+            continue
+        if not data.strip():
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not _env_text_has_keys(text):
+            continue
+        corrupt = None
+        try:
+            if p.exists():
+                corrupt = p.with_name(f"{p.name}.corrupt.{int(time.time())}")
+                os.replace(str(p), str(corrupt))
+            write_env_atomic(p, text, mode=mode)
+        except OSError:
+            return None
+        return {"restored": str(cand), "corrupt": str(corrupt) if corrupt else None}
+    return None
 
 
 def read_installed_version(env_path: str | Path) -> str:

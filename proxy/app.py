@@ -665,12 +665,29 @@ def _env_watch_parse(raw: str, kind: str):
     return raw
 
 
+def _recover_env_file(path: str) -> None:
+    """.env 缺失/零字节/无有效键时从备份恢复（3.8.7，对齐上游 3.4.0 #173）。"""
+    try:
+        try:
+            from .env_merge import recover_env_file
+        except ImportError:
+            from env_merge import recover_env_file
+        rec = recover_env_file(path)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("env recover error: %s", e)
+        return
+    if rec:
+        logger.warning(".env 缺失/损坏，已从备份恢复: %s（损坏原件: %s）",
+                       rec.get("restored"), rec.get("corrupt") or "无")
+
+
 def apply_env_hot_reload(env_path: "str | None" = None) -> list[str]:
     """解析 .env 应用白名单键；返回发生变化的 CONF 键名（空 = 无变化）。
 
     环境变量同步写原始字符串（recommend 等模块直接读 os.environ）。
     """
     path = env_path or _env_watch_path()
+    _recover_env_file(path)
     kv = dict(parse_env_file(path)[0])
     changed: list[str] = []
     for env_key, (conf_key, kind) in _ENV_WATCH_KEYS.items():
@@ -721,8 +738,12 @@ async def _env_watch_loop() -> None:
         try:
             await asyncio.sleep(_ENV_WATCH_INTERVAL_S)
             cur = _env_watch_stat()
-            if cur is None or cur == last:
-                last = cur
+            if cur is None:
+                # .env 消失/被删：尝试从备份恢复（恢复后 stat 变化，下一轮走热重载）
+                _recover_env_file(_env_watch_path())
+                last = _env_watch_stat()
+                continue
+            if cur == last:
                 continue
             await asyncio.sleep(_ENV_WATCH_DEBOUNCE_S)
             settled = _env_watch_stat()
